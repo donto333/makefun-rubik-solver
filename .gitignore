@@ -1,0 +1,5 @@
+node_modules/
+practice-out/
+.scratch/
+*.log
+*.tar.gz
