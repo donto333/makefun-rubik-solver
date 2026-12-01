@@ -266,18 +266,25 @@ const phaseTwo = [0,1,2,4,7,9,10,11,13,16];
 const p2Moves = phaseTwo.length;
 const factorial = [1,1,2,6,24,120,720,5040,40320];
 
-function rank(a) {
-  let seen = 0, value = 0;
-  for (let i = 0; i < a.length; i++) {
-    const v = a[i];
-    let lower = (seen & ((1 << v)-1));
-    lower -= (lower >>> 1) & 0x55;
-    lower = (lower & 0x33) + ((lower >>> 2) & 0x33);
-    lower = (lower + (lower >>> 4)) & 15;
-    value = value * (a.length - i) + v - lower;
-    seen |= 1 << v;
+// Factor the eight-piece rank into an ordered prefix and a relative suffix.
+const prefixRank = new Uint16Array(4096), suffixRank = new Uint8Array(4096);
+for (let i = 0; i < 8; i++) for (let j = 0; j < 8; j++) {
+  if (i===j) continue;
+  for (let k = 0; k < 8; k++) {
+    if (k===i || k===j) continue;
+    for (let l = 0; l < 8; l++) {
+      if (l===i || l===j || l===k) continue;
+      const key = i | (j<<3) | (k<<6) | (l<<9);
+      const b = j-(i<j), c = k-(i<k)-(j<k), d = l-(i<l)-(j<l)-(k<l);
+      prefixRank[key] = (((i*7+b)*6+c)*5+d)*24;
+      suffixRank[key] = 6*((i>j)+(i>k)+(i>l))+2*((j>k)+(j>l))+(k>l);
+    }
   }
-  return value;
+}
+function rank(a) {
+  const first = a[0] | (a[1]<<3) | (a[2]<<6) | (a[3]<<9);
+  if (a.length === 4) return suffixRank[first];
+  return prefixRank[first]+suffixRank[a[4] | (a[5]<<3) | (a[6]<<6) | (a[7]<<9)];
 }
 
 function unrank(value, n) {
@@ -814,13 +821,22 @@ function improveTwoPhase(jobs, limit) {
     [6,0,32_000_000,10_000],
     [6,1,22_000_000,12_000]
   ];
+  const finalPass = stages.length;
+  stages.push(
+    [2,3,25_000_000,48_000],
+    [1,4,20_000_000,100_000],
+    [3,2,28_000_000,30_000],
+    [4,2,25_000_000,20_000],
+    [5,2,20_000_000,18_000],
+    [6,2,20_000_000,16_000]
+  );
   const lastStage=new Map(stages.map(([pre],i)=>[pre,i]));
   for (let stage=0;stage<stages.length;stage++) {
     const [pre,slack,budget,probe]=stages[stage];
 
     if (limit <= 0) break;
     const weights=jobs.map(j=>{
-      if (j.best.length<=15 || pre>=3 && j.best.length<17 || pre===6 && j.best.length<18) return 0;
+      if (j.best.length<=15 || stage>=finalPass && j.best.length<=17 || pre>=3 && j.best.length<17 || pre===6 && j.best.length<18) return 0;
       return j.best.length<=16 ? 1 : j.best.length===17 ? 2 : 5;
     });
     const total=weights.reduce((a,b)=>a+b,0);
@@ -861,7 +877,7 @@ function improveTwoPhase(jobs, limit) {
   }
 }
 
-improveTwoPhase(jobs, 390_000_000);
+improveTwoPhase(jobs, 425_000_000);
 const cornerPerm = c => rank(c.map(v => v/3));
 const cpAllMove = transitions(40320,cm,i => {
   const a = unrank(i,8);
@@ -1120,7 +1136,7 @@ function shortenExactly(jobs,budget) {
     if (result.moves) save(job,result.moves);
     else if (result.finished) job.proven=Math.max(job.proven,depth+1);
     budget-=result.used;
-    return result.finished;
+    return result;
   }
   const initialBudget = budget;
   for (const job of jobs) {
@@ -1141,24 +1157,52 @@ function shortenExactly(jobs,budget) {
     else if (a.finished || z.finished) job.proven=Math.max(job.proven,depth+1);
   }
   for (const job of jobs) {
-    const depth=Math.min(15,job.best.length-1);
-    if (depth>=job.proven) tryDepth(job,depth,Math.min(4_500_000,budget));
+    const depth = Math.min(15,job.best.length-1);
+    if (depth < job.proven || budget <= 0) continue;
+    const result = tryDepth(job,depth,Math.min(8_000_000,budget));
+    job.proofCost = result.used;
   }
-  const stages = [
-    [15,2_000_000,3,16], [16,2_000_000,4,17], [17,2_000_000,3,18],
-    [16,2_000_000,10,17], [17,2_000_000,15,18], [18,2_000_000,10,19]
+
+  for (const job of jobs) {
+    const depth = job.best.length-1;
+    if (depth>15 || depth<job.proven || budget<=0) continue;
+    tryDepth(job,depth,Math.min(6_000_000,budget));
+  }
+
+  // The generator guarantees a witness of at most 18 moves. Search for
+  // shorter witnesses before using the larger, deeper search trees.
+  const witnessFloor = budget-Math.min(40_000_000,Math.floor(budget/3));
+  for (let depth=16; depth<=18 && budget>witnessFloor; depth++) {
+    for (const job of jobs) {
+      if (job.best.length<=18 || depth<job.proven || budget<=witnessFloor) continue;
+      const cap = depth===16 ? Math.min(18_000_000,5*(job.proofCost ?? 0)) : 8_000_000;
+      if (cap) tryDepth(job,depth,Math.min(cap,budget-witnessFloor));
+    }
+  }
+
+  // Work at depth 15 predicts the cost of completing the next depth.
+  // Leave some work for shorter witnesses on cubes with longer incumbents.
+  const reserve = Math.min(30_000_000, Math.floor(budget/3));
+  const cheapest = jobs.filter(job=>job.best.length>job.proven)
+    .sort((a,b)=>(a.proofCost ?? 0)-(b.proofCost ?? 0));
+  for (const job of cheapest) {
+    if (job.best.length !== 17 || job.proven !== 16) continue;
+    const allotment = budget-reserve;
+    if (allotment < 10*job.proofCost) break;
+    tryDepth(job,16,Math.min(allotment,16*job.proofCost));
+  }
+
+  const rounds = [
+    [17,7_000_000,2], [18,10_000_000,2], [16,5_000_000,8],
+    [17,9_000_000,10], [18,12_000_000,10]
   ];
-  for (const [depth,quantum,rounds,minimum] of stages) for (let k=0;k<rounds && budget>0;k++) {
-    const order = jobs.slice().sort((a,b) => {
-      if (depth<=16) return a.best.length-b.best.length;
-      return b.best.length-a.best.length;
-    });
+  for (const [depth,quantum,count] of rounds) for (let round=0;round<count && budget>0;round++) {
+    const order = depth === 16 ? cheapest : jobs.slice().sort((a,b)=>b.best.length-a.best.length);
     for (const job of order) {
       if (budget<=0) break;
-      if (job.best.length<minimum || depth < job.proven || depth >= job.best.length) continue;
+      if (depth>=job.best.length || depth<job.proven) continue;
       tryDepth(job,depth,Math.min(quantum,budget));
     }
   }
 }
-
-shortenExactly(jobs,160_000_000);
+shortenExactly(jobs,190_000_000);
