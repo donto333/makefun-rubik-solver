@@ -108,7 +108,54 @@ for (let mask = 4095; mask >= 0; mask--) {
 }
 const slice = edges => maskIndex[edges.reduce((mask, v, i) => mask | (+(v >= 16) << i), 0)];
 const TWISTS = 2187, FLIPS = 2048, SLICES = 495;
-const PHASE_ONE_LIMIT = 9, PHASE_ONE_DIAMETER = 12;
+const PHASE_ONE_LIMIT = 8, PHASE_ONE_DIAMETER = 12;
+const budgetConfig = {
+  fallback: 600_000,
+  upper: 370_000_000,
+  exact: 18_000_000,
+  variantScan: 72_000,
+  windowTotal: 1_200_000,
+  windowProbe: 55_000,
+  exactScout: 300_000,
+  exactSlice: 2_000_000,
+  exactRounds: 10,
+};
+// Premove lengths and the largest phase-one lower bound worth probing for each group.
+const premoveGroups = [
+  { lengths: [0], bound: 10 },
+  { lengths: [1, 2], bound: 10 },
+  { lengths: [3], bound: 9 },
+  { lengths: [4], bound: 8 },
+  { lengths: [5], bound: 7 },
+];
+// Each pass specifies the premove group, extra phase-one depth, total work
+// across cubes, and maximum work per root. The later passes target longer answers.
+const upperStages = [
+  [0, 0, 1_450_000, 14_500],
+  [0, 1, 5_800_000, 65_250],
+  [0, 2, 14_500_000, 145_000],
+  [1, 0, 13_050_000, 4_350],
+  [0, 3, 15_950_000, 261_000],
+  [1, 1, 23_200_000, 13_050],
+  [2, 0, 21_750_000, 7_250],
+  [3, 0, 26_100_000, 10_150],
+  [2, 1, 29_000_000, 15_950],
+  [1, 2, 29_000_000, 21_750],
+  [4, 0, 37_700_000, 11_600],
+  [0, 4, 13_050_000, 333_500],
+  [3, 1, 29_000_000, 18_850],
+  [2, 2, 27_550_000, 26_100],
+  [4, 1, 29_000_000, 17_400],
+  [1, 3, 26_100_000, 31_900],
+  [3, 2, 26_100_000, 29_000],
+  [4, 2, 26_100_000, 26_100],
+  [0, 5, 18_000_000, 450_000],
+  [1, 4, 23_000_000, 70_000],
+  [2, 3, 27_000_000, 40_000],
+  [3, 3, 25_000_000, 30_000],
+  [4, 3, 24_000_000, 30_000]
+];
+const lateUpperPasses = 5;
 
 function transitions(size, moves, transform, Type = Uint16Array) {
   const table = new Type(size * moves.length);
@@ -418,7 +465,7 @@ function fallback(c,e) {
     }
     return false;
   }
-  // The table is exact through depth nine. Complete the last three layers by search.
+  // Complete phase one by search beyond the layers covered by the table.
   const [t,f,s] = coordinates(c,e);
   let depth=phaseOneBound(t,f,s);
   while (depth<=PHASE_ONE_DIAMETER && !enter(t,f,s,depth,-1)) depth++;
@@ -429,7 +476,7 @@ function fallback(c,e) {
   }
   const cp = rank(c.map(v => v/3)), ep = rank(e.slice(0,8).map(v => v/2));
   const sp = rank(e.slice(8).map(v => v/2-8));
-  let quota = 1_000_000;
+  let quota = budgetConfig.fallback;
   const phaseOneLength = path.length;
   function finish(c,e,s,left,last) {
     if (!c && !e && !s) return true;
@@ -552,8 +599,9 @@ function phaseTwoPerimeter() {
 
 function makePremoves(max) {
   const ranges = Array.from({length:max+1},()=>[]);
-  const corner = new Uint8Array(810_000*8), edge = new Uint8Array(810_000*12);
-  const code = new Uint32Array(810_000);
+  const capacity = 480_000;
+  const corner = new Uint8Array(capacity*8), edge = new Uint8Array(capacity*12);
+  const code = new Uint32Array(capacity);
   let count = 0;
   function visit(c,e,word,depth,last) {
     const row = count++;
@@ -562,8 +610,6 @@ function makePremoves(max) {
     code[row] = word;
     ranges[depth].push(row);
     if (depth === max) return;
-    // Sample one eighth of the longest prefix layer, using a fixed word hash.
-    if (depth === 5 && (Math.imul(word^(word>>>11),0x9e3779b9)>>>29)) return;
     for (const m of allowed[last+1]) {
       if (!depth && phaseTwo.includes(m)) continue;
       visit(multiply(c,cm[m],3),multiply(e,em[m],2),(word<<5)|m,depth+1,m);
@@ -639,15 +685,13 @@ function phaseOnePerimeter() {
 }
 
 function improveTwoPhase(jobs, limit) {
-  const inH = new Uint8Array(18);
-  for (const m of phaseTwo) inH[m] = 1;
   const finishWord = phaseTwoPerimeter();
   const tailOne = phaseOnePerimeter();
   const undoFrame = new Uint8Array(16*18);
   for (let s = 0; s < 16; s++) for (let m = 0; m < 18; m++) undoFrame[s*18+frameMove[s*18+m]] = m;
-  const {corner,edge,code,ranges} = makePremoves(6);
+  const {corner,edge,code,ranges} = makePremoves(5);
   const pools = jobs.map(() => []);
-  function buildVariants(job, lengths, cap, minBound, maxBound) {
+  function buildVariants(job, lengths, cap, maxBound) {
     // Each pair stores a premove row, its frame and length, and the
     // normalized phase-one coordinates. Keep the smallest bounds first.
     const options = Array.from({length:PHASE_ONE_LIMIT+2},()=>[]);
@@ -673,7 +717,7 @@ function improveTwoPhase(jobs, limit) {
             }
             const p=classes[(maskIndex[sm]<<11)|(f&2047)], tw=twists[(p&15)*TWISTS+t];
             const bound=distance[(p>>>4)*TWISTS+tw];
-            if (bound<minBound || bound>maxBound) continue;
+            if (bound>maxBound) continue;
             const bucket=buckets[bound];
             if (len<4 || bucket.length<7000) bucket.push(row|(len<<20)|frame|(bound<<26),p|(tw<<20));
           }
@@ -697,7 +741,7 @@ function improveTwoPhase(jobs, limit) {
     return {variants,frames};
   }
   const path = [];
-  let work, depth, max, frame, premoves, job, suffix, stateDepth;
+  let work, depth, max, frame, premoves, job, row, stateDepth;
   const states = new Uint8Array(20*24);
   const cornerOrder = new Uint8Array(8), edgeOrder = new Uint8Array(8), sliceOrder = new Uint8Array(4);
   function finish(c,e,s,left,last) {
@@ -733,6 +777,12 @@ function improveTwoPhase(jobs, limit) {
       const moveFrame = (p & 15)*18, slots = (p & 15)*20;
       const head = tailOne.head(p,t,left);
       if (!head) return false;
+      if (stateDepth < 0) {
+        const {c0,e0} = frame;
+        for (let k=0;k<8;k++) states[k] = (corner[row*8+((c0[k]/3)|0)]/3)|0;
+        for (let k=0;k<12;k++) states[8+k] = edge[row*12+(e0[k]>>1)]>>1;
+        stateDepth = 0;
+      }
       while (stateDepth < prefix) {
         const step = path[stateDepth]*20, from = stateDepth++*20, to = from+20;
         for (let k=0;k<20;k++) states[to+k] = states[from+permSources[step+k]];
@@ -740,8 +790,10 @@ function improveTwoPhase(jobs, limit) {
       const base = prefix*20;
       for (let i = head; i; i = tailOne.links[i]) {
         const word = tailOne.words[i];
+        work -= 2;
+        if (work < 0) return true;
         if (left && last >= 0 && ((undoFrame[moveFrame+(word&31)]/3)|0) === ((last/3)|0)) continue;
-        work -= 22;
+        work -= 20;
         if (work < 0) return true;
         const tail = Math.min(10,max-depth-premoves);
         if (tail < 0) return true;
@@ -770,6 +822,9 @@ function improveTwoPhase(jobs, limit) {
           const ending = path.slice(prefix);
           path.length = prefix;
           for (let j = 0, bits = word; j < left; j++, bits >>>= 5) path.push(undoFrame[moveFrame+(bits&31)]);
+          const suffix = new Array(premoves);
+          let bits = code[row];
+          for (let j=premoves-1;j>=0;j--) { suffix[j]=bits&31; bits>>>=5; }
           let answer = path.concat(ending,suffix).map(m => 3*axes[frame.axis].indexOf((m/3)|0)+m%3);
           if (frame.reversed) answer = answer.reverse().map(inverseMove);
           save(job,answer);
@@ -786,7 +841,6 @@ function improveTwoPhase(jobs, limit) {
     if (work < 0) return true;
     for (let i = 0; i < moves.length; i++) {
       const m = moves[i];
-      if (!rem && inH[m]) continue;
       const k = frameMove[f+m], np = repMove[a+k], sym = np&15;
       const nt = twistStep[b+k*16+sym];
       if (distance[(np>>>4)*TWISTS+nt] > rem) continue;
@@ -797,46 +851,16 @@ function improveTwoPhase(jobs, limit) {
     return false;
   }
 
-  // Search shallow phase-one paths across axes before spending deeper probes.
-  const stages = [
-    [0,0,2_000_000,10_000],
-    [0,1,4_000_000,60_000],
-    [0,2,12_000_000,220_000],
-    [1,0,10_000_000,4_000],
-    [0,3,16_000_000,500_000],
-    [1,1,22_000_000,12_000],
-    [2,0,25_000_000,5_000],
-    [3,0,28_000_000,8_000],
-    [2,1,30_000_000,14_000],
-    [1,2,35_000_000,20_000],
-    [4,0,45_000_000,9_000],
-    [0,4,16_000_000,700_000],
-    [3,1,32_000_000,18_000],
-    [2,2,28_000_000,25_000],
-    [4,1,30_000_000,14_000],
-    [5,0,25_000_000,10_000],
-    [1,3,20_000_000,32_000],
-    [0,5,16_000_000,1_200_000],
-    [5,1,22_000_000,15_000],
-    [6,0,32_000_000,10_000],
-    [6,1,22_000_000,12_000]
-  ];
-  const finalPass = stages.length;
-  stages.push(
-    [2,3,25_000_000,48_000],
-    [1,4,20_000_000,100_000],
-    [3,2,28_000_000,30_000],
-    [4,2,25_000_000,20_000],
-    [5,2,20_000_000,18_000],
-    [6,2,20_000_000,16_000]
-  );
-  const lastStage=new Map(stages.map(([pre],i)=>[pre,i]));
-  for (let stage=0;stage<stages.length;stage++) {
-    const [pre,slack,budget,probe]=stages[stage];
+  const lateStages = upperStages.length - lateUpperPasses;
+  const lastStage=new Map(upperStages.map(([pre],i)=>[pre,i]));
+  for (let stage=0;stage<upperStages.length;stage++) {
+    const [pre, slack, stageBudget, probe] = upperStages[stage];
 
     if (limit <= 0) break;
     const weights=jobs.map(j=>{
-      if (j.best.length<=15 || stage>=finalPass && j.best.length<=17 || pre>=3 && j.best.length<17 || pre===6 && j.best.length<18) return 0;
+      if (j.best.length <= 15) return 0;
+      if (stage >= lateStages && j.best.length <= 17) return 0;
+      if (pre >= 3 && j.best.length < 17) return 0;
       return j.best.length<=16 ? 1 : j.best.length===17 ? 2 : 5;
     });
     const total=weights.reduce((a,b)=>a+b,0);
@@ -844,11 +868,10 @@ function improveTwoPhase(jobs, limit) {
       job = jobs[i];
       if (!weights[i] || limit<=0) continue;
       if (!pools[i][pre]) {
-        const lengths=[[0],[1,2],[3],[4],[5],[4],[6]][pre];
-        const bounds=[10,10,9,8,7,9,7][pre];
-        pools[i][pre]=buildVariants(job,lengths,pre===6 ? 160_000 : pre===4 && total>15 ? 90_000 : Infinity,pre===5 ? 9 : 0,bounds);
+        const {lengths, bound} = premoveGroups[pre];
+        pools[i][pre] = buildVariants(job, lengths, budgetConfig.variantScan, bound);
       }
-      let allot = Math.min(Math.floor(budget*weights[i]/total),limit);
+      let allot = Math.min(Math.floor(stageBudget*weights[i]/total),limit);
       const {variants,frames}=pools[i][pre];
       for (let k=0;k<variants.length;k+=2) {
         if (allot <= 0 || limit <= 0 || job.best.length <= 15) break;
@@ -856,19 +879,22 @@ function improveTwoPhase(jobs, limit) {
         premoves=(entry>>>20)&7;
         depth=(entry>>>26)+slack;
         max = Math.min(21,job.best.length-1);
-        if (max < depth+premoves) continue;
+        if (max < depth+premoves) {
+          limit--;
+          allot--;
+          continue;
+        }
         work = Math.min(allot,probe);
         const before = work;
-        path.length = 0;
-        frame=frames[(entry>>>23)&7];
-        const {c0,e0}=frame, row=entry&0xfffff;
-        for (let k=0;k<8;k++) states[k] = (corner[row*8+((c0[k]/3)|0)]/3)|0;
-        for (let k=0;k<12;k++) states[8+k] = edge[row*12+(e0[k]>>1)]>>1;
-        stateDepth = 0;
-        suffix=new Array(premoves);
-        let bits=code[row];
-        for(let j=premoves-1;j>=0;j--) { suffix[j]=bits&31; bits>>>=5; }
-        reach(root&0xfffff,root>>>20,depth,-1);
+        work -= 8;
+        if (work >= 0) {
+          path.length = 0;
+          frame=frames[(entry>>>23)&7];
+          row=entry&0xfffff;
+          stateDepth = -1;
+          reach(root&0xfffff,root>>>20,depth,-1);
+        }
+        work = Math.max(0, work);
         limit -= before-work;
         allot -= before-work;
       }
@@ -877,7 +903,7 @@ function improveTwoPhase(jobs, limit) {
   }
 }
 
-improveTwoPhase(jobs, 425_000_000);
+improveTwoPhase(jobs, budgetConfig.upper);
 const cornerPerm = c => rank(c.map(v => v/3));
 const cpAllMove = transitions(40320,cm,i => {
   const a = unrank(i,8);
@@ -890,7 +916,7 @@ const symCornerPerm = symmetryMaps.map(a => {
 const cornerTable = orbitTable(40320,(cp,s) => {
   const a = unrank(cp,8), [to,from] = symCornerPerm[s];
   return rank(from.map(i => to[a[i]]));
-},(cp,m) => cpAllMove[cp*18+m],twistSym,12,7_500_000);
+},(cp,m) => cpAllMove[cp*18+m],twistSym,9,7_500_000);
 
 function cornerBound(cp,t) {
   const p = cornerTable.classes[cp];
@@ -957,7 +983,7 @@ for (let i=0; i<distance.length; i++) {
 // Above depth seven the low distances can share one two-bit value.
 // Almost all search probes fall in this range.
 function searchBound(p,t,left) {
-  if (left > 10) return 0;
+  if (left > PHASE_ONE_LIMIT+1) return 0;
   const i = (p>>>4)*TWISTS+t;
   return left >= 8 ? 7 + ((quickDistance[i>>>2]>>>((i&3)*2))&3) : distance[i];
 }
@@ -1013,7 +1039,7 @@ function optimal(p,t,q,u,r,v,cp,co,left,last) {
   }
   if (!left) return false;
   let mask = legalMask[prev];
-  if (left <= 10) mask = inverseMask(left,offset,mask);
+  if (left <= PHASE_ONE_LIMIT+1) mask = inverseMask(left,offset,mask);
   // A saved prefix points to the first branch still to visit.
   if (resume && resume.length === last) resume = null;
   if (--work < 0) {
@@ -1069,12 +1095,12 @@ function optimal(p,t,q,u,r,v,cp,co,left,last) {
   return false;
 }
 
-function jobSearch(c,e,preferReverse) {
+function jobSearch(c,e) {
   const direct = start(c,e);
   const cc = inverse(c,3), ee = inverse(e,2);
   const reverse = start(cc,ee);
   const weight = states => states.reduce((sum,s) => sum + 2**s[2],0);
-  const reversed = preferReverse ?? weight(reverse) > weight(direct);
+  const reversed = weight(reverse) > weight(direct);
   const root = reversed ? reverse : direct;
   const c0 = reversed ? cc : c, e0 = reversed ? ee : e;
   const cp = cornerPerm(c0), co = orient(c0,3);
@@ -1109,7 +1135,7 @@ function attempt(search,depth,limit) {
   if (resume) search.frontiers.set(depth,resume);
   else search.frontiers.delete(depth);
   if (solution && search.reversed) solution.reverse().forEach((m,i) => { solution[i] = inverseMove(m); });
-  return {used:limit-work,finished:!resume,moves:solution};
+  return {used:limit-Math.max(0,work),finished:!resume,moves:solution};
 }
 
 function shortenExactly(jobs,budget) {
@@ -1138,71 +1164,32 @@ function shortenExactly(jobs,budget) {
     budget-=result.used;
     return result;
   }
-  const initialBudget = budget;
+  const windowFloor = budget - Math.min(budget, budgetConfig.windowTotal);
   for (const job of jobs) {
-    for (let length=12;length<=14 && job.best.length>15;length++) {
-      for (let start=0;start+length<=job.best.length && budget>initialBudget-7_000_000;start++) {
-        if (searchWindow(job,start,length,80_000)) start=-1;
+    for (let length=12;length<=14 && job.best.length>17;length++) {
+      for (let start=0;start+length<=job.best.length && budget>windowFloor;start++) {
+        if (searchWindow(job,start,length,Math.min(budget-windowFloor,budgetConfig.windowProbe))) start=-1;
       }
     }
-    // Compare the two directions by the work to search a shallow depth.
-    const f=jobSearch(job.c,job.e,false), b=jobSearch(job.c,job.e,true);
-    const depth=Math.min(13,job.best.length-1);
-    const a=attempt(f,depth,350_000), z=attempt(b,depth,350_000);
-    budget-=a.used+z.used;
-    job.search=z.used < a.used ? b : f;
-    job.proven=job.search.lower;
-    const answer=a.moves ?? z.moves;
-    if (answer) save(job,answer);
-    else if (a.finished || z.finished) job.proven=Math.max(job.proven,depth+1);
-  }
-  for (const job of jobs) {
+    job.search = jobSearch(job.c,job.e);
+    job.proven = job.search.lower;
+    if (job.best.length<=15 || budget<=0) continue;
     const depth = Math.min(15,job.best.length-1);
-    if (depth < job.proven || budget <= 0) continue;
-    const result = tryDepth(job,depth,Math.min(8_000_000,budget));
-    job.proofCost = result.used;
+    const result = tryDepth(job,depth,Math.min(budgetConfig.exactScout,budget));
+    job.scoutCost = result.used;
   }
 
-  for (const job of jobs) {
-    const depth = job.best.length-1;
-    if (depth>15 || depth<job.proven || budget<=0) continue;
-    tryDepth(job,depth,Math.min(6_000_000,budget));
-  }
-
-  // The generator guarantees a witness of at most 18 moves. Search for
-  // shorter witnesses before using the larger, deeper search trees.
-  const witnessFloor = budget-Math.min(40_000_000,Math.floor(budget/3));
-  for (let depth=16; depth<=18 && budget>witnessFloor; depth++) {
-    for (const job of jobs) {
-      if (job.best.length<=18 || depth<job.proven || budget<=witnessFloor) continue;
-      const cap = depth===16 ? Math.min(18_000_000,5*(job.proofCost ?? 0)) : 8_000_000;
-      if (cap) tryDepth(job,depth,Math.min(cap,budget-witnessFloor));
-    }
-  }
-
-  // Work at depth 15 predicts the cost of completing the next depth.
-  // Leave some work for shorter witnesses on cubes with longer incumbents.
-  const reserve = Math.min(30_000_000, Math.floor(budget/3));
-  const cheapest = jobs.filter(job=>job.best.length>job.proven)
-    .sort((a,b)=>(a.proofCost ?? 0)-(b.proofCost ?? 0));
-  for (const job of cheapest) {
-    if (job.best.length !== 17 || job.proven !== 16) continue;
-    const allotment = budget-reserve;
-    if (allotment < 10*job.proofCost) break;
-    tryDepth(job,16,Math.min(allotment,16*job.proofCost));
-  }
-
-  const rounds = [
-    [17,7_000_000,2], [18,10_000_000,2], [16,5_000_000,8],
-    [17,9_000_000,10], [18,12_000_000,10]
-  ];
-  for (const [depth,quantum,count] of rounds) for (let round=0;round<count && budget>0;round++) {
-    const order = depth === 16 ? cheapest : jobs.slice().sort((a,b)=>b.best.length-a.best.length);
+  // A shallow search estimates the cost of a deeper attempt. Revisit unfinished
+  // searches in slices so one hard cube cannot spend the entire allowance.
+  const order = jobs.filter(job=>job.best.length>15)
+    .sort((a,b)=>a.scoutCost/(a.best.length-15)-b.scoutCost/(b.best.length-15));
+  for (let round=0;round<budgetConfig.exactRounds && budget>0;round++) {
     for (const job of order) {
       if (budget<=0) break;
-      if (depth>=job.best.length || depth<job.proven) continue;
-      tryDepth(job,depth,Math.min(quantum,budget));
+      const depth = Math.min(job.best.length-1,round<2 ? 17 : 18);
+      if (depth<16 || depth<job.proven) continue;
+      tryDepth(job,depth,Math.min(budgetConfig.exactSlice,budget));
     }
   }
 }
-shortenExactly(jobs,190_000_000);
+shortenExactly(jobs,budgetConfig.exact);
